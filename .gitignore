@@ -4,3 +4,5 @@
 *.local.json
 node_modules/
 .DS_Store
+starlux-flight-stock-state.json
+starlux-flight-stock-state.json.tmp

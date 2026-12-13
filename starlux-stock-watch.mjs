@@ -11,6 +11,7 @@ const sessionFile = fileURLToPath(new URL('./starlux-session.local.json', import
 const productName = '星宇 AIRSORAYAMA A350-1000 1:200 銀色模型 B-58553'
 const addLabel = /^(Add to Cart|加入購物車|加入購物袋)$/i
 const soldLabel = /^(Sold Out|Out of Stock|售完|已售完|已售完畢|售罄|已售罄|缺貨|暫時缺貨|補貨中|已售罄，補貨中)[.!！。]?$/i
+const stockDropStep = 10
 const loginLabel = /^(Log in|Sign in|登入|會員登入)$/i
 
 function classify({ product, sessionActive, sold, enabled, controls }) {
@@ -29,24 +30,58 @@ async function inspectProduct(page) {
   const sessionActive = await headerLogin.count() === 0
   if (!sessionActive) throw new Error('頁首顯示登入入口，請確認登入狀態。')
 
-  const title = page.getByText(/^(?=.*A350-1000)(?=.*B-58553).*(?:銀|Silver)[）)]?$/i).filter({ visible: true })
-  await title.first().waitFor({ timeout: 10000 }).catch(error => {
+  const title = page.locator('h1')
+    .filter({ hasText: /^(?=.*A350-1000)(?=.*B-58553).*(?:銀|Silver)/is })
+  await title.first().waitFor({ state: 'attached', timeout: 10000 }).catch(error => {
     if (error.name !== 'TimeoutError') throw error
     throw new Error('商品頁找不到含 A350-1000、B-58553 和銀色的商品標題。')
   })
   const cart = page.locator('a, button, [role="button"]').filter({ hasText: addLabel })
     .or(page.locator('input[value="加入購物車"], input[value="Add to Cart"]')).filter({ visible: true })
-  const section = title.first().locator('xpath=ancestor::*').filter({ has: cart }).last()
+  const titleSpans = await title.first().locator(':scope > span').allTextContents()
+  const name = chineseProductName(titleSpans)
+  const section = title.first().locator("xpath=ancestor::div[contains(concat(' ', normalize-space(@class), ' '), ' con ')][1]")
   const buttons = await section.locator(cart).all()
   const enabled = buttons.length === 1 && await buttons[0].isEnabled() &&
     await buttons[0].evaluate(el => !el.closest('.disabled, [disabled], [aria-disabled="true"]') &&
       getComputedStyle(el).pointerEvents !== 'none')
   const sold = await section.getByText(soldLabel).filter({ visible: true }).count()
-  const status = classify({ product: true, sessionActive, sold: sold > 0, enabled, controls: buttons.length })
+  const quantities = await section.locator('.form-stepper a.btn-plus[data-salesstockqty]').evaluateAll(
+    elements => elements.map(element => element.getAttribute('data-salesstockqty')))
+  const quantity = quantities.length === 1 ? parseStockQuantity(quantities[0]) : null
+  const status = classify({ product: true, sessionActive, sold: sold > 0 || quantity === 0,
+    enabled, controls: buttons.length })
   if (status === 'unknown') {
     throw new Error(`商品區偵測到 ${buttons.length} 個購物車按鈕和 ${sold} 個售完標記，無法判定庫存。`)
   }
-  return status
+  return { name, status, quantity: status === 'unavailable' ? 0 : quantity }
+}
+
+function parseStockQuantity(value) {
+  if (!/^\d+$/.test(value ?? '')) return null
+  const quantity = Number(value)
+  return Number.isSafeInteger(quantity) ? quantity : null
+}
+
+function chineseProductName(titleSpans) {
+  const chineseTitle = titleSpans[1]?.trim()
+  return chineseTitle && /\p{Script=Han}/u.test(chineseTitle)
+    ? chineseTitle
+    : 'A350-1000 1:200 飛機模型B-58553（銀）'
+}
+
+function startupStockMessage(name, quantity) {
+  if (quantity === 0) return name + ' 目前已售完'
+  if (quantity === null) return name + ' 目前庫存數量無法讀取'
+  return name + ' 目前庫存為 ' + quantity + ' 件'
+}
+
+function stockThresholds(baseline, quantity) {
+  const thresholds = []
+  for (let threshold = baseline - stockDropStep; threshold >= quantity; threshold -= stockDropStep) {
+    thresholds.push(threshold)
+  }
+  return thresholds
 }
 
 async function check(page) {
@@ -101,7 +136,12 @@ async function updateNotification(status, sessionId) {
   const saved = await loadState()
   const state = saved.sessionId === sessionId ? saved : { sessionId, notified: false }
   if (status === 'unavailable') {
-    if (state.notified || state.retryKey) await saveState({ sessionId, notified: false })
+    if (state.notified || state.retryKey) {
+      state.notified = false
+      delete state.retryKey
+      delete state.startedAt
+      await saveState(state)
+    }
     return
   }
   if (state.notified) return
@@ -112,8 +152,41 @@ async function updateNotification(status, sessionId) {
   }
   await push(['✈️ 星宇商品頁顯示可加入購物車', productName,
     '庫存可能隨時變動，請開啟商品頁確認。', productUrl].join('\n'), state.retryKey)
-  await saveState({ sessionId, notified: true })
+  state.notified = true
+  delete state.retryKey
+  delete state.startedAt
+  await saveState(state)
   console.log('LINE 已接受推播')
+}
+
+async function updateStockNotification(quantity, sessionId) {
+  const saved = await loadState()
+  const state = saved.sessionId === sessionId ? saved : { sessionId, notified: false }
+  const stock = state.stock ??= {}
+  const sendPending = async () => {
+    const { threshold, observedQuantity, retryKey } = stock.pending
+    await push(['✈️ 星宇商品庫存下降 10 件', productName,
+      '已達庫存門檻：' + threshold + ' 件', '本次查到庫存：' + observedQuantity + ' 件',
+      productUrl].join('\n'), retryKey)
+    stock.baseline = threshold
+    delete stock.pending
+    await saveState(state)
+    console.log('LINE 已接受庫存下降通知，門檻：' + threshold + ' 件')
+  }
+
+  if (stock.pending) await sendPending()
+  if (quantity === null || quantity === stock.lastQuantity) return
+
+  if (stock.baseline === undefined || quantity > stock.lastQuantity) {
+    stock.baseline = quantity
+  }
+  for (const threshold of stockThresholds(stock.baseline, quantity)) {
+    stock.pending = { threshold, observedQuantity: quantity, retryKey: randomUUID() }
+    await saveState(state)
+    await sendPending()
+  }
+  stock.lastQuantity = quantity
+  await saveState(state)
 }
 
 async function main() {
@@ -127,7 +200,21 @@ async function main() {
     assert.equal(classify({ ...available, product: false }), 'unknown')
     assert.equal(classify({ ...available, controls: 2 }), 'unknown')
     assert.match('售完', soldLabel)
-    console.log('庫存判斷測試通過')
+    assert.equal(chineseProductName(['English', ' 中文商品 ']), '中文商品')
+    assert.equal(chineseProductName(['English']), 'A350-1000 1:200 飛機模型B-58553（銀）')
+    assert.equal(startupStockMessage('商品', 77), '商品 目前庫存為 77 件')
+    assert.equal(startupStockMessage('商品', 0), '商品 目前已售完')
+    assert.equal(startupStockMessage('商品', null), '商品 目前庫存數量無法讀取')
+    assert.equal(parseStockQuantity('78'), 78)
+    assert.equal(parseStockQuantity('0'), 0)
+    for (const invalid of [null, '', '-1', '1.5', '9007199254740992']) {
+      assert.equal(parseStockQuantity(invalid), null)
+    }
+    assert.deepEqual(stockThresholds(78, 69), [])
+    assert.deepEqual(stockThresholds(78, 68), [68])
+    assert.deepEqual(stockThresholds(78, 55), [68, 58])
+    assert.deepEqual(stockThresholds(10, 0), [0])
+    console.log('庫存判斷與下降門檻測試通過')
     return
   }
   if (mode === '--test-line') {
@@ -139,7 +226,7 @@ async function main() {
   const checkOnly = mode === '--check'
   if (mode && !setup && !checkOnly) throw new Error('支援 --setup、--check、--test-line、--self-test')
   if (!setup && !checkOnly) credentials()
-  const seconds = Number(process.env.CHECK_INTERVAL_SECONDS ?? '300')
+  const seconds = Number(process.env.CHECK_INTERVAL_SECONDS ?? '600')
   if (!Number.isInteger(seconds) || seconds < 60 || seconds > 86400) {
     throw new Error('CHECK_INTERVAL_SECONDS 必須是 60 到 86400 的整數')
   }
@@ -157,7 +244,7 @@ async function main() {
           const answer = await terminal.question('請登入、選好航段並開啟銀色模型商品頁，按 Enter 檢查，或輸入 q 結束。')
           if (answer.trim().toLowerCase() === 'q' || !browser.isConnected()) return
           try {
-            status = await inspectProduct(page)
+            ({ status } = await inspectProduct(page))
           } catch (error) {
             console.error(error.message)
           }
@@ -179,17 +266,34 @@ async function main() {
     const { sessionId, storageState } = JSON.parse(session)
     if (!sessionId || !storageState) throw new Error('請重新執行 --setup 更新本機登入狀態')
     const page = await browser.newPage({ locale: 'zh-TW', storageState })
+    const startupRetryKey = randomUUID()
+    let startupMessage
+    let startupNotified = false
     for (;;) {
       try {
-        const status = await check(page)
+        const { name, status, quantity } = await check(page)
         const time = new Date().toLocaleString('zh-TW', { timeZone: 'Asia/Taipei' })
-        console.log(time, { available: '可加入購物車', unavailable: '售完',
-          unknown: '無法判定商品狀態。若登入已過期，請重新執行 --setup' }[status])
+        console.log(time, name, { available: '可加入購物車', unavailable: '售完',
+          unknown: '無法判定商品狀態。若登入已過期，請重新執行 --setup' }[status], quantity === null ? '庫存數量無法讀取' : '庫存：' + quantity + ' 件')
         if (checkOnly) {
           if (status === 'unknown') process.exitCode = 2
           break
         }
-        await updateNotification(status, sessionId)
+        if (!startupNotified) {
+          startupMessage ??= startupStockMessage(name, quantity) + '\n' + productUrl
+          try {
+            await push(startupMessage, startupRetryKey)
+            startupNotified = true
+            console.log('LINE 已接受啟動庫存通知')
+          } catch (error) {
+            console.error(error.message)
+          }
+        }
+        try {
+          await updateNotification(status, sessionId)
+        } finally {
+          await updateStockNotification(quantity, sessionId)
+        }
       } catch (error) {
         if (checkOnly || !browser.isConnected()) throw error
         console.error(error.message)

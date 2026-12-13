@@ -1,6 +1,6 @@
-# 星宇銀色飛機模型 LINE 補貨通知
+# 星宇銀色飛機模型 LINE 庫存通知
 
-監控 béshopping 商品 DFB600109（A350-1000 1:200 銀色模型 B-58553）。程式每 5 分鐘用本機保存的登入狀態開啟商品頁。商品區顯示可用的「加入購物車／Add to Cart」時，才發 LINE。商品區顯示「售完」會等待下一次補貨。讀不到商品狀態時，會在終端機顯示無法判定。
+監控 béshopping 商品 DFB600109（A350-1000 1:200 銀色模型 B-58553）。程式每 10 分鐘用本機保存的登入狀態開啟商品頁。程式會在商品恢復可購買或庫存跨過下降門檻時發送 LINE 通知。讀不到商品狀態時，會在終端機顯示無法判定。
 
 ## 安裝
 
@@ -16,7 +16,7 @@ npx playwright install chromium
 1. 將下列設定加到專案的 UTF-8 `.env`。商品頁不顯示航班資料，可移除舊的 `STARLUX_FLIGHT_LABEL`。
 
 ~~~dotenv
-CHECK_INTERVAL_SECONDS=300
+CHECK_INTERVAL_SECONDS=600
 ~~~
 
 2. 在 VS Code 終端機執行第一行。在新開的 Chromium 視窗登入 béshopping，選好要監控的航段並回到模型商品頁，再回終端機按 Enter。原本 Chrome 的登入狀態不會自動帶入。
@@ -40,4 +40,10 @@ node --env-file=.env starlux-stock-watch.mjs --test-line
 node --env-file=.env starlux-stock-watch.mjs
 ```
 
-同一段可購買狀態只發一次，確認售完後會重新等待。請保持電腦與程式運作，一次執行一個實例。按 Ctrl+C 停止。保留 `starlux-flight-stock-state.json` 即可在重啟時延續通知狀態。
+每次啟動監控，首次成功查詢商品後會發送一則 LINE，顯示商品頁標題第二個 `span` 的名稱和當下庫存。若頁面未提供第二個中文標題 `span`，使用銀色模型的中文名稱。庫存為 0 時顯示「目前已售完」。讀不到數量時會顯示「目前庫存數量無法讀取」。
+
+同一段可購買狀態只發一次補貨通知，確認售完後會重新等待。
+
+庫存數量取自「加入購物車」旁「＋」按鈕的 `data-salesstockqty`。首次讀到數量時建立基準。例如從 78 件開始，降到 68、58 件各發一次 LINE。若一次從 78 降到 55，會發兩則，並附上實際讀到的 55 件。庫存回升時以新數量重新起算。讀不到有效數值時保留先前的追蹤狀態。
+
+請保持電腦與程式運作，一次執行一個實例。按 Ctrl+C 停止。保留 `starlux-flight-stock-state.json` 即可在重啟時延續通知狀態。
